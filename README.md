@@ -2,6 +2,41 @@
 
 OCR-powered table extraction utility for accounting-style terminal screenshots. Converts green-on-black terminal images into structured CSV and Excel output using Tesseract OCR with rule-based post-processing.
 
+## What's new in v6 (branch `fix/year-filter-ocr-robustness`)
+
+Changes made after client feedback (slow runs; rows missed when the terminal font changes):
+
+- **Target Year in the GUI** (Capture Settings tab). The year is passed to the extractor, so only that year is exported.
+- **Skip older pages while capturing.** Records are listed newest-first, so once a page only shows years older than the Target Year, the rest of that section is skipped (toggle under the year field).
+- **About 5x faster OCR.** Images are processed in parallel (`--workers`, default: CPU threads − 2, max 8), and the preview reuses the extraction pass instead of running Tesseract a second time.
+- **Text-size normalization (font changes).** Each screenshot is cropped to the terminal area and rescaled so the text is always about 30 px tall. This keeps small fonts and small windows readable.
+- **Two OCR passes with voting.** Black/white and grayscale readings vote on each field. Rows where the passes disagree are re-read line by line.
+- **Tolerant parsing.** Dates are still found when `/` is read as `7` (`01709/2025`); before, those rows were silently dropped. Document numbers are read from the column position, so `BZU1` is found, and C/R codes like `7AAC` and `VI07` are kept intact.
+- **Doc-number repair.** A leading `8` becomes `B` (`8522` → `B522`), and rare look-alike variants are snapped to the common value in the batch (`BE74` → `B674`). Every correction is printed in the log.
+- The GUI log now streams extractor progress live, and the Windows encoding crash (`UnicodeEncodeError`) is fixed.
+- The `Check` column in the summary counts rows whose doc/amount still failed validation; review their `raw_ocr_line`.
+
+### Start Capture flow
+
+1. Choose the policy in the terminal by hand, as before.
+2. In the tool, pick the terminal window once with **Select...**, set **Target Year** and **OCR Engine**, then click **Start Capture**.
+3. The tool checks that the OCR engine is ready, installing it on first use if needed.
+4. A large red on-screen countdown asks the user to **let go of the mouse and keyboard** (in English and Malay). If the mouse is still moving at the end, the countdown waits up to 5 extra seconds. **Cancel** or **Stop Capture** aborts.
+5. The tool restores the terminal window if it is minimized, brings it to the front, and checks it really is in front. If the window was reopened, it is found again by title. Before every key press it re-checks focus; if it can't get the window back, it stops, so keys are never sent to another program.
+6. Pages are captured, then OCR runs and the CSV is written.
+
+### OCR engines
+
+| Engine | Notes |
+|--------|-------|
+| `tesseract` (default) | Needs Tesseract installed. Two passes with voting; best results so far. |
+| `rapidocr` | No separate program to install: `pip install rapidocr_onnxruntime` runs automatically the first time it is selected (needs internet once). Slower per page. |
+| `template` | Character template matching for the fixed terminal font. Enabled after calibration from a recorded session. |
+
+If the chosen engine is unavailable, the tool logs why and falls back to the other one. CLI: `--engine tesseract|rapidocr|template`.
+
+To go back to the previous behaviour for one run: `python extract.py ... --no-preprocess` (raw screenshot, single pass).
+
 ## Features
 
 - **Direct pytesseract integration** — Uses Python binding for Tesseract instead of subprocess calls
@@ -115,6 +150,11 @@ python extract.py --batch --folder ./images --recursive
 | `--xlsx PATH` | Excel `.xlsx` output path |
 | `--no-prompt` | Do not ask for year; export all years unless `--year` is supplied |
 | `--no-debug` | Turn off per-file terminal debug summary |
+| `--workers N` | Number of images OCR'd in parallel (default auto) |
+| `--no-retry` | Single pass only, no voting or line re-reads (fastest, less accurate) |
+| `--no-preprocess` | Legacy mode: OCR the raw screenshot without crop/rescale |
+| `--grayscale-only` | Use grayscale instead of black/white for the main pass |
+| `--year-filter YYYY` | Same as `--year` |
 | `--debug` | Force per-file terminal debug summary on |
 
 ## Output Files
@@ -148,7 +188,15 @@ All settings are centralized in `settings.py`. Key configuration classes:
 - `OCR_ENGINE_MODE` — Tesseract engine mode (default: 3 = auto)
 - `TESSERACT_PATH` — Explicit Tesseract executable path
 
+- `TARGET_TEXT_HEIGHT` — Text height (px) screenshots are rescaled to (default: 30)
+- `PASSES` — Preprocessing variants that vote on every field (default: `['binary', 'gray']`)
+- `RETRY_FAILED_LINES` / `RETRY_VARIANTS` / `RETRY_MAX_READS` — Line re-reads for uncertain rows
+- `DOC_STARTS_WITH_LETTER`, `SNAP_DOC_NUMBERS` — Document number repair (see above)
+
+`BatchSettings.WORKERS` — Parallel OCR workers (0 = auto)
+
 ### `PreprocessingSettings`
+- `AUTO_CROP_TERMINAL` — Crop to the dark terminal area before OCR (default: `True`)
 - `PIL_THRESHOLD` — Binarization threshold (0–255, default: 122)
 - `CONTRAST_ENHANCEMENT` — Contrast multiplier (default: 1.2)
 - `APPLY_SHARPENING` — Enable sharpening filter (default: `True`)

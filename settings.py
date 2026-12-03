@@ -39,6 +39,47 @@ class OCRSettings:
     #   TESSERACT_PATH = r'C:\Program Files\Tesseract-OCR'  # directory also supported
     TESSERACT_PATH = ''
 
+    # --- OCR engine -------------------------------------------------------------
+    # 'tesseract' - Tesseract OCR (needs tesseract.exe installed)
+    # 'rapidocr'  - RapidOCR (PaddleOCR models, CPU). Installed automatically
+    #               with pip the first time it is used (~60 MB incl. models)
+    # 'template'  - character template matching (available after calibration
+    #               from a recorded session)
+    # The GUI's "OCR Engine" box overrides this; CLI: --engine
+    ENGINE = 'tesseract'
+
+    # RapidOCR tuning
+    RAPIDOCR_TEXT_HEIGHT = 16       # rescale text to this height before RapidOCR
+    RAPIDOCR_PASSES = ['gray']      # one pass; RapidOCR is slower per pass
+    RAPIDOCR_RETRY_MAX_READS = 2
+    RAPIDOCR_THREADS = 0            # 0 = all CPU threads
+
+    # --- Font-size normalisation -------------------------------------------
+    # The screenshot is cropped to the terminal area and rescaled so text is
+    # always about this many pixels tall, whatever font / window size the
+    # terminal uses. 30 gave the best results on the sample screenshots.
+    TARGET_TEXT_HEIGHT = 30
+    MAX_UPSCALE = 4.0
+    MIN_SCALE = 0.6
+
+    # --- Accuracy -------------------------------------------------------------
+    # Main OCR pass: 'binary' (black/white), 'gray', 'color' or 'raw'
+    # ('raw' = old behaviour: whole screenshot, no crop/rescale, single pass)
+    PRIMARY_VARIANT = 'binary'
+    # Every page is read once per variant here; each field is decided by vote
+    PASSES = ['binary', 'gray']
+    # Rows where the passes disagree (or a field looks invalid) are re-read
+    # line-by-line with these variants, at most RETRY_MAX_READS extra reads
+    RETRY_FAILED_LINES = True
+    RETRY_VARIANTS = ['color', 'gray', 'binary']
+    RETRY_MAX_READS = 4
+    # Document numbers start with a letter: 8522 -> B522
+    DOC_STARTS_WITH_LETTER = True
+    # Replace a rare doc number with a much more common one in the same batch
+    # when they differ by one look-alike character (BE74 -> B674). Every
+    # correction is printed in the log.
+    SNAP_DOC_NUMBERS = True
+
 
 # ============================================================================
 # IMAGE PREPROCESSING SETTINGS
@@ -86,6 +127,13 @@ class PreprocessingSettings:
     # Draw OCR bounding boxes and confidence on masked preview image
     # Boxes are color-coded: green >= 80%, yellow 50-79%, red < 50%
     MASKED_PREVIEW_SHOW_BBOXES = True
+
+    # Crop OCR to the dark terminal area (drops title bar, menus, taskbar)
+    AUTO_CROP_TERMINAL = True
+
+    # Erase the emulator's crosshair cursor lines (and other long thin rules)
+    # before OCR; a line through a number otherwise breaks the row
+    REMOVE_CROSSHAIR = True
 
 
 # ============================================================================
@@ -207,7 +255,7 @@ class PathSettings:
     DEFAULT_INPUT_IMAGE = 'frame_0015.png'
     
     # Default input folder for batch processing
-    DEFAULT_INPUT_FOLDER = 'frames_masked\frames_masked'
+    DEFAULT_INPUT_FOLDER = r'frames_masked\frames_masked'
     
     # Temporary preprocessed image name
     TEMP_PREPROCESSED_IMAGE = 'preprocessed.png'
@@ -385,6 +433,9 @@ class BatchSettings:
     
     # Show progress for each file
     SHOW_FILE_PROGRESS = True
+
+    # Number of images OCR'd in parallel (0 = auto: CPU threads - 2, max 8)
+    WORKERS = 0
 
 
 # ============================================================================

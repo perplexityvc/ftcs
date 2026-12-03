@@ -1,3 +1,8 @@
 __pycache__/
 captured_screens/
 masked_inspection/
+
+# client data: recordings and manual calculation workbooks stay local
+*.mp4
+*.crdownload
+Manual calculation*.xlsx

@@ -7,6 +7,7 @@ import json
 import threading
 import subprocess
 import sys
+import ctypes
 from datetime import datetime
 from skimage.metrics import structural_similarity as ssim
 from pathlib import Path
@@ -66,6 +67,15 @@ class Config:
     # OCR masking controls (percent)
     MASK_TOP_PERCENT = 33.0
     MASK_BOTTOM_PERCENT = 15.0
+
+    # Year filter: only rows of this year are exported ("" = all years)
+    YEAR_FILTER = ""
+
+    # OCR engine: 'tesseract', 'rapidocr' or 'template'
+    OCR_ENGINE = "tesseract"
+    # Records are listed newest-first, so once a page only shows years older
+    # than YEAR_FILTER the rest of that section can be skipped.
+    EARLY_STOP_OLDER_YEARS = True
     
     @classmethod
     def load_from_file(cls):
@@ -111,12 +121,68 @@ class Config:
             'disable_processing': cls.DISABLE_PROCESSING,
             'mask_top_percent': cls.MASK_TOP_PERCENT,
             'mask_bottom_percent': cls.MASK_BOTTOM_PERCENT,
+            'year_filter': cls.YEAR_FILTER,
+            'ocr_engine': cls.OCR_ENGINE,
+            'early_stop_older_years': cls.EARLY_STOP_OLDER_YEARS,
         }
         try:
             with open(cls.CONFIG_FILE, 'w') as f:
                 json.dump(config_data, f, indent=2)
         except Exception as e:
             print(f"Could not save config: {e}")
+
+
+# ============================================================================
+# WINDOW FOCUS (Windows)
+# ============================================================================
+
+def _user32():
+    try:
+        return ctypes.windll.user32
+    except Exception:
+        return None
+
+
+def foreground_window_handle():
+    u = _user32()
+    return int(u.GetForegroundWindow() or 0) if u else 0
+
+
+def is_window(hwnd):
+    u = _user32()
+    return bool(u and hwnd and u.IsWindow(hwnd))
+
+
+def bring_window_to_front(hwnd, retries=4):
+    """Restore (if minimised) and focus a window. Returns True when the
+    window really is the foreground window afterwards."""
+    u = _user32()
+    if not u or not hwnd or not u.IsWindow(hwnd):
+        return False
+    kernel32 = ctypes.windll.kernel32
+    for _ in range(retries):
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            u.ShowWindow(hwnd, 5)  # SW_SHOW
+        # Windows only lets the process that owns the foreground change it;
+        # attaching to that thread's input queue lifts the restriction
+        # (no key presses are sent, so the terminal's menu is not triggered).
+        fg = u.GetForegroundWindow()
+        fg_thread = u.GetWindowThreadProcessId(fg, None) if fg else 0
+        my_thread = kernel32.GetCurrentThreadId()
+        attached = bool(fg_thread and fg_thread != my_thread and u.AttachThreadInput(my_thread, fg_thread, True))
+        try:
+            u.BringWindowToTop(hwnd)
+            u.SetForegroundWindow(hwnd)
+            u.SetFocus(hwnd)
+        finally:
+            if attached:
+                u.AttachThreadInput(my_thread, fg_thread, False)
+        time.sleep(0.4)
+        if int(u.GetForegroundWindow() or 0) == int(hwnd):
+            return True
+    return False
 
 
 # ============================================================================
@@ -222,6 +288,26 @@ class ScreenCapture:
 
         return (left, top, width, height)
 
+    def resolve_target_window(self, log=print):
+        """Return the handle of the target window. If the saved handle is gone
+        (program was restarted), find the window again by its title."""
+        if self.target_window_handle > 0 and (is_window(self.target_window_handle) or _user32() is None):
+            return self.target_window_handle
+        title = (self.target_window_title or '').strip()
+        if not title or gw is None:
+            return 0
+        candidates = [w for w in gw.getWindowsWithTitle(title)
+                      if int(getattr(w, '_hWnd', getattr(w, 'hWnd', 0)) or 0) > 0]
+        exact = [w for w in candidates if (getattr(w, 'title', '') or '').strip() == title]
+        chosen = (exact or candidates or [None])[0]
+        if chosen is None:
+            return 0
+        handle = int(getattr(chosen, '_hWnd', getattr(chosen, 'hWnd', 0)) or 0)
+        if self.target_window_handle and handle != self.target_window_handle:
+            log(f"Saved window handle no longer exists; found '{chosen.title}' again (handle={handle})")
+        self.target_window_handle = handle
+        return handle
+
     def find_window_by_handle(self, handle):
         """Find a window object by OS handle."""
         for win in gw.getAllWindows():
@@ -284,6 +370,16 @@ class AutomationEngine:
         self.section_count = 0
         self.is_running = False
         self.should_stop = False
+        # The GUI shows its own on-screen countdown; headless runs use the log one
+        self.skip_countdown = False
+        self.target_hwnd = 0
+        self.target_year = self._parse_year(getattr(config, 'YEAR_FILTER', ''))
+        self.early_stop = (
+            self.target_year is not None
+            and getattr(config, 'EARLY_STOP_OLDER_YEARS', True)
+            and not getattr(config, 'DISABLE_PROCESSING', False)
+        )
+        self._page_years = None
         
         self.stats = {
             'start_time': None,
@@ -292,6 +388,42 @@ class AutomationEngine:
             'comparisons': 0
         }
     
+    @staticmethod
+    def _parse_year(value):
+        value = str(value or '').strip()
+        if len(value) == 4 and value.isdigit():
+            return int(value)
+        return None
+
+    def section_done_for_year(self, img):
+        """True when this page only shows rows older than the target year
+        (pages are listed newest-first), so later pages can be skipped."""
+        if not self.early_stop:
+            return False
+        try:
+            if self._page_years is None:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                from extract import page_years
+                self._page_years = page_years
+            years = self._page_years(img)
+        except Exception as e:
+            self.log(f"Year check unavailable ({e}); paging through everything", "WARNING")
+            self.early_stop = False
+            return False
+        if not years:
+            return False
+        newest_first = all(a >= b for a, b in zip(years, years[1:]))
+        oldest_first = all(a <= b for a, b in zip(years, years[1:])) and years[0] != years[-1]
+        if newest_first and max(years) < self.target_year:
+            self.log(f"Page years {min(years)}-{max(years)} are all before {self.target_year}: "
+                     f"skipping the rest of this section")
+            return True
+        if oldest_first and min(years) > self.target_year:
+            self.log(f"Page years {min(years)}-{max(years)} are all after {self.target_year}: "
+                     f"skipping the rest of this section")
+            return True
+        return False
+
     def log(self, message, level="INFO"):
         """Log message through callback if available."""
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -318,22 +450,60 @@ class AutomationEngine:
         else:
             self.log("Target window: FULL SCREEN")
         self.log(f"SSIM tolerance: {self.config.SSIM_TOLERANCE}")
+        if self.target_year is not None:
+            self.log(f"Target year: {self.target_year}"
+                     + (" (early stop on older pages ON)" if self.early_stop else ""))
+        else:
+            self.log("Target year: ALL (every page is captured)")
         self.log(f"Max pages/section: {self.config.MAX_PAGES_PER_SECTION}")
         self.log(f"Max sections: {self.config.MAX_SECTIONS}")
         self.log("")
-        self.log("PLEASE FOCUS THE TARGET WINDOW NOW!")
-        
-        for i in range(int(self.config.INITIAL_DELAY), 0, -1):
-            if self.should_stop:
-                return False
-            self.log(f"Starting in {i} seconds...")
-            time.sleep(1)
-        
+
+        if not self.skip_countdown:
+            self.log("LET GO OF THE MOUSE AND KEYBOARD!")
+            for i in range(int(self.config.INITIAL_DELAY), 0, -1):
+                if self.should_stop:
+                    return False
+                self.log(f"Starting in {i} seconds...")
+                time.sleep(1)
+
+        if not self.focus_target_window(first_time=True):
+            return False
         self.log("Starting automation NOW!")
         return True
+
+    def focus_target_window(self, first_time=False):
+        """Bring the selected program window to the front. Returns False (and
+        stops) if that is impossible, so keys never go to the wrong window."""
+        has_target = (int(getattr(self.config, 'TARGET_WINDOW_HANDLE', 0) or 0) > 0
+                      or (getattr(self.config, 'TARGET_WINDOW_TITLE', '') or '').strip())
+        if not has_target or _user32() is None:
+            return True  # full-screen mode / non-Windows: nothing to focus
+        hwnd = self.capture.resolve_target_window(log=self.log)
+        if not hwnd:
+            self.log("Target window not found - is the program still open? "
+                     "Use 'Select...' to choose it again.", "ERROR")
+            self.should_stop = True
+            return False
+        self.target_hwnd = hwnd
+        if foreground_window_handle() == hwnd:
+            return True
+        if not first_time:
+            self.log("Target window lost focus (was something clicked?) - bringing it back", "WARNING")
+        if bring_window_to_front(hwnd):
+            if first_time:
+                self.log(f"Brought target window to the front: {self.config.TARGET_WINDOW_TITLE}")
+            time.sleep(0.3)
+            return True
+        self.log("Could not bring the target window to the front. Stopping so no keys "
+                 "are sent to another program.", "ERROR")
+        self.should_stop = True
+        return False
     
     def simulate_key_and_wait(self, key):
         """Simulate key press and wait for screen to stabilize."""
+        if not self.focus_target_window():
+            raise RuntimeError("target window is not in front; capture stopped")
         pyautogui.press(key)
         time.sleep(self.config.SCROLL_DELAY)
         
@@ -370,9 +540,10 @@ class AutomationEngine:
         self.log(f"Saved: {filename} ({size} bytes)")
         self.stats['pages'] += 1
         last_page_img = current_img
-        
+        section_done = self.section_done_for_year(current_img)
+
         # Page through section
-        while page_count < self.config.MAX_PAGES_PER_SECTION and not self.should_stop:
+        while not section_done and page_count < self.config.MAX_PAGES_PER_SECTION and not self.should_stop:
             # Simulate PageDown
             self.simulate_key_and_wait('pagedown')
             
@@ -407,6 +578,9 @@ class AutomationEngine:
                         self.log(f"Failed to save {filename}", "WARNING")
 
                     last_page_img = new_img
+                    if self.section_done_for_year(new_img):
+                        self.stats['skipped_sections'] = self.stats.get('skipped_sections', 0) + 1
+                        break
             else:
                 page_count += 1
                 self.stats['pages'] += 1
@@ -567,6 +741,9 @@ class AutomationGUI:
         
         # PyAutoGUI failsafe
         pyautogui.FAILSAFE = True
+        self.countdown_win = None
+        self.cancel_requested = False
+        self.run_engine = Config.OCR_ENGINE
         
         # Build UI
         self.create_widgets()
@@ -624,7 +801,7 @@ class AutomationGUI:
                    textvariable=self.scroll_delay_var, width=15).grid(row=2, column=1, sticky=tk.W, pady=5)
         
         # Initial Delay
-        ttk.Label(config_frame, text="Initial Delay (sec):").grid(row=3, column=0, sticky=tk.W, pady=5)
+        ttk.Label(config_frame, text="Countdown before start (sec):").grid(row=3, column=0, sticky=tk.W, pady=5)
         self.initial_delay_var = tk.DoubleVar(value=Config.INITIAL_DELAY)
         ttk.Spinbox(config_frame, from_=1, to=30, increment=1, 
                    textvariable=self.initial_delay_var, width=15).grid(row=3, column=1, sticky=tk.W, pady=5)
@@ -653,9 +830,34 @@ class AutomationGUI:
         ttk.Spinbox(config_frame, from_=1, to=10, increment=1, 
                    textvariable=self.max_consecutive_var, width=15).grid(row=7, column=1, sticky=tk.W, pady=5)
         
+        # Target Year
+        ttk.Label(config_frame, text="Target Year:").grid(row=8, column=0, sticky=tk.W, pady=5)
+        self.year_filter_var = tk.StringVar(value=Config.YEAR_FILTER)
+        year_frame = ttk.Frame(config_frame)
+        year_frame.grid(row=8, column=1, sticky=tk.W, pady=5)
+        ttk.Entry(year_frame, textvariable=self.year_filter_var, width=15).grid(row=0, column=0, sticky=tk.W, padx=(0, 5))
+        ttk.Label(year_frame, text="e.g. 2025  (blank = all years)", foreground="gray").grid(row=0, column=1, sticky=tk.W)
+        self.early_stop_var = tk.BooleanVar(value=Config.EARLY_STOP_OLDER_YEARS)
+        ttk.Checkbutton(
+            config_frame,
+            text="Skip rest of a section once pages only show years older than the target year (faster)",
+            variable=self.early_stop_var,
+        ).grid(row=9, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+
+        # OCR engine
+        ttk.Label(config_frame, text="OCR Engine:").grid(row=10, column=0, sticky=tk.W, pady=5)
+        self.ocr_engine_var = tk.StringVar(value=Config.OCR_ENGINE)
+        engine_frame = ttk.Frame(config_frame)
+        engine_frame.grid(row=10, column=1, sticky=tk.W, pady=5)
+        ttk.Combobox(engine_frame, textvariable=self.ocr_engine_var, state="readonly", width=13,
+                     values=["tesseract", "rapidocr", "template"]).grid(row=0, column=0, sticky=tk.W, padx=(0, 5))
+        ttk.Label(engine_frame, foreground="gray",
+                  text="tesseract = current | rapidocr = installs itself on first use | "
+                       "template = after calibration").grid(row=0, column=1, sticky=tk.W)
+
         # Config buttons
         config_btn_frame = ttk.Frame(config_frame)
-        config_btn_frame.grid(row=8, column=0, columnspan=2, pady=10)
+        config_btn_frame.grid(row=11, column=0, columnspan=2, pady=10)
         ttk.Button(config_btn_frame, text="Save Config", 
                   command=self.save_config).pack(side=tk.LEFT, padx=5)
         ttk.Button(config_btn_frame, text="Load Config", 
@@ -772,12 +974,12 @@ class AutomationGUI:
             features_frame,
             text="Disable processing altogether (capture-only mode)",
             variable=self.disable_processing_var,
-        ).grid(row=10, column=0, sticky=tk.W, pady=8)
+        ).grid(row=12, column=0, sticky=tk.W, pady=8)
 
         ttk.Label(
             features_frame,
             text="Capture-only mode disables adaptive waits, stop guards, and OCR post-processing.",
-        ).grid(row=11, column=0, sticky=tk.W, pady=(2, 0))
+        ).grid(row=13, column=0, sticky=tk.W, pady=(2, 0))
         
         # === Control Section ===
         control_frame = ttk.LabelFrame(main_frame, text="Control", padding="10")
@@ -979,6 +1181,9 @@ class AutomationGUI:
         Config.DISABLE_PROCESSING = self.disable_processing_var.get()
         Config.MASK_TOP_PERCENT = float(self.mask_top_percent_var.get())
         Config.MASK_BOTTOM_PERCENT = float(self.mask_bottom_percent_var.get())
+        Config.YEAR_FILTER = self.year_filter_var.get().strip()
+        Config.OCR_ENGINE = self.ocr_engine_var.get().strip() or "tesseract"
+        Config.EARLY_STOP_OLDER_YEARS = self.early_stop_var.get()
     
     def load_config_to_ui(self):
         """Load Config values to UI."""
@@ -1005,6 +1210,9 @@ class AutomationGUI:
         self.disable_processing_var.set(Config.DISABLE_PROCESSING)
         self.mask_top_percent_var.set(Config.MASK_TOP_PERCENT)
         self.mask_bottom_percent_var.set(Config.MASK_BOTTOM_PERCENT)
+        self.year_filter_var.set(Config.YEAR_FILTER)
+        self.ocr_engine_var.set(Config.OCR_ENGINE)
+        self.early_stop_var.set(Config.EARLY_STOP_OLDER_YEARS)
     
     def save_config(self):
         """Save current configuration to file."""
@@ -1048,6 +1256,9 @@ class AutomationGUI:
             Config.DISABLE_PROCESSING = False
             Config.MASK_TOP_PERCENT = 33.0
             Config.MASK_BOTTOM_PERCENT = 15.0
+            Config.YEAR_FILTER = ""
+            Config.OCR_ENGINE = "tesseract"
+            Config.EARLY_STOP_OLDER_YEARS = True
             self.load_config_to_ui()
             self.log_message("Configuration reset to defaults")
     
@@ -1065,23 +1276,139 @@ class AutomationGUI:
             messagebox.showerror("Error", "Please specify a save directory!")
             return
 
+        year_text = self.year_filter_var.get().strip()
+        if year_text and not (len(year_text) == 4 and year_text.isdigit()):
+            messagebox.showerror("Error", "Target Year must be a 4-digit year (e.g. 2025) or blank for all years")
+            return
+
         if self.require_window_var.get() and int(self.target_window_handle_var.get().strip() or 0) <= 0:
             messagebox.showerror("Error", "Please select a target window handle (window-only capture is required)")
             return
         
-        # Create engine with log callback
-        self.engine = AutomationEngine(Config, log_callback=self.thread_safe_log_message)
-        
         # Update UI state
         self.start_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
+        self.run_engine = Config.OCR_ENGINE
+        self.cancel_requested = False
+
+        # 1) make sure the OCR engine (and its models) is ready - may download
+        # 2) on-screen countdown so the user lets go of the mouse
+        # 3) bring the program window to the front and capture
+        self.status_var.set("Preparing OCR engine...")
+        threading.Thread(target=self.prepare_ocr_engine, daemon=True).start()
+
+    def prepare_ocr_engine(self):
+        """Runs in a worker thread before the countdown."""
+        needs_ocr = not getattr(Config, 'DISABLE_PROCESSING', False) and (
+            getattr(Config, 'ENABLE_POST_PROCESSING', True)
+            or (Config.YEAR_FILTER and getattr(Config, 'EARLY_STOP_OLDER_YEARS', True)))
+        if needs_ocr:
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import extract
+                extract.ocr.ENGINE = Config.OCR_ENGINE
+                self.thread_safe_log_message(f"Checking OCR engine '{Config.OCR_ENGINE}'...")
+                self.run_engine = extract.ensure_engine(Config.OCR_ENGINE, log=self.thread_safe_log_message)
+                self.thread_safe_log_message(f"OCR engine ready: {self.run_engine}")
+            except Exception as e:
+                msg = str(e)
+                self.thread_safe_log_message(f"OCR engine problem: {msg}")
+                self.root.after(0, lambda: (messagebox.showerror("OCR engine", msg), self.automation_finished()))
+                return
+        self.root.after(0, self.begin_countdown)
+
+    def begin_countdown(self):
+        if self.cancel_requested:
+            self.automation_finished()
+            return
+        self.status_var.set("Countdown...")
+        seconds = max(1, int(round(float(Config.INITIAL_DELAY or 5))))
+        self.show_countdown(seconds, self.launch_capture_thread)
+
+    def launch_capture_thread(self):
+        if self.cancel_requested:
+            self.automation_finished()
+            return
+        self.engine = AutomationEngine(Config, log_callback=self.thread_safe_log_message)
+        self.engine.skip_countdown = True
         self.status_var.set("Running...")
-        
-        # Start automation in separate thread
         self.automation_thread = threading.Thread(target=self.run_automation, daemon=True)
         self.automation_thread.start()
-        
         self.log_message("Automation started")
+
+    def show_countdown(self, seconds, on_done):
+        """Big always-on-top countdown telling the user to let go of the
+        mouse. If the mouse is still moving near the end, the countdown waits
+        (up to 5 extra seconds)."""
+        win = tk.Toplevel(self.root)
+        self.countdown_win = win
+        win.overrideredirect(True)
+        win.attributes('-topmost', True)
+        bg, fg = '#B00020', 'white'
+        win.configure(bg=bg)
+
+        tk.Label(win, text="\u26a0  AUTOMATIC CAPTURE IS STARTING", bg=bg, fg=fg,
+                 font=('Arial', 20, 'bold')).pack(pady=(18, 4))
+        tk.Label(win, text="LET GO OF THE MOUSE AND KEYBOARD", bg=bg, fg='#FFEB3B',
+                 font=('Arial', 22, 'bold')).pack()
+        tk.Label(win, text="Lepaskan tetikus dan papan kekunci", bg=bg, fg='#FFEB3B',
+                 font=('Arial', 16, 'bold')).pack(pady=(0, 4))
+        number = tk.Label(win, text=str(seconds), bg=bg, fg=fg, font=('Arial', 64, 'bold'))
+        number.pack()
+        warn = tk.Label(win, text="", bg=bg, fg='#FFEB3B', font=('Arial', 14, 'bold'))
+        warn.pack()
+        target = (Config.TARGET_WINDOW_TITLE or 'the selected window')[:60]
+        tk.Label(win, bg=bg, fg=fg, font=('Arial', 10), justify=tk.CENTER, wraplength=640,
+                 text=f"The tool will bring '{target}' to the front and press keys in it.\n"
+                      "Do not use the computer until it finishes. Emergency stop: move the "
+                      "mouse to the TOP-LEFT corner of the screen.").pack(pady=(4, 6))
+        tk.Button(win, text="Cancel", command=self.cancel_countdown, width=12).pack(pady=(0, 16))
+        # size to content (works with any Windows display scaling), then centre
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth() + 60, win.winfo_reqheight()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+
+        state = {'left': seconds, 'extra': 0, 'pos': None}
+
+        def tick():
+            if self.cancel_requested or not win.winfo_exists():
+                return
+            try:
+                pos = tuple(pyautogui.position())
+            except Exception:
+                pos = None
+            moving = state['pos'] is not None and pos != state['pos']
+            state['pos'] = pos
+            if state['left'] <= 1 and moving and state['extra'] < 5:
+                state['extra'] += 1
+                warn.config(text="Mouse is still moving - please let go! / Tetikus masih bergerak!")
+            else:
+                state['left'] -= 1
+                if not moving:
+                    warn.config(text="")
+            if state['left'] <= 0:
+                win.destroy()
+                self.countdown_win = None
+                on_done()
+                return
+            number.config(text=str(state['left']))
+            win.after(1000, tick)
+
+        try:
+            state['pos'] = tuple(pyautogui.position())
+        except Exception:
+            pass
+        win.after(1000, tick)
+
+    def cancel_countdown(self):
+        self.cancel_requested = True
+        win = getattr(self, 'countdown_win', None)
+        if win is not None and win.winfo_exists():
+            win.destroy()
+        self.countdown_win = None
+        self.log_message("Start cancelled")
+        self.automation_finished()
     
     def run_automation(self):
         """Run automation (called in separate thread)."""
@@ -1129,6 +1456,10 @@ class AutomationGUI:
 
         output_csv = os.path.join(capture_dir, 'combined_output.csv')
         cmd = [sys.executable, extract_script, '--batch', '--folder', capture_dir, '--csv', output_csv]
+        year_filter = str(getattr(Config, 'YEAR_FILTER', '') or '').strip()
+        if year_filter:
+            cmd.extend(['--year', year_filter])
+        cmd.extend(['--engine', getattr(self, 'run_engine', None) or getattr(Config, 'OCR_ENGINE', 'tesseract')])
         if not getattr(Config, 'ENABLE_IMAGE_PREPROCESSING', True):
             cmd.append('--no-preprocess')
         else:
@@ -1156,24 +1487,28 @@ class AutomationGUI:
         self.thread_safe_log_message("Starting OCR extraction on captured screenshots...")
         self.thread_safe_log_message(f"Command: {' '.join(cmd)}")
 
+        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            # stream progress live instead of waiting silently for the end
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', env=env,
+                cwd=os.path.dirname(extract_script),
+            )
         except Exception as exc:
             self.thread_safe_log_message(f"OCR extraction failed to start: {exc}")
             return
 
-        if result.returncode == 0:
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                self.thread_safe_log_message(line)
+        returncode = proc.wait()
+
+        if returncode == 0:
             self.thread_safe_log_message(f"OCR extraction completed. Output: {output_csv}")
-            if result.stdout.strip():
-                self.thread_safe_log_message("Extractor output (last lines):")
-                for line in result.stdout.strip().splitlines()[-8:]:
-                    self.thread_safe_log_message(line)
         else:
-            self.thread_safe_log_message(f"OCR extraction failed with exit code {result.returncode}")
-            if result.stderr.strip():
-                self.thread_safe_log_message("Extractor error output:")
-                for line in result.stderr.strip().splitlines()[-8:]:
-                    self.thread_safe_log_message(line)
+            self.thread_safe_log_message(f"OCR extraction failed with exit code {returncode}")
     
     def automation_finished(self):
         """Called when automation completes."""
@@ -1183,6 +1518,10 @@ class AutomationGUI:
     
     def stop_automation(self):
         """Stop the running automation."""
+        if getattr(self, 'countdown_win', None) is not None or not (self.automation_thread and self.automation_thread.is_alive()):
+            if not (self.engine and self.engine.is_running):
+                self.cancel_countdown()
+                return
         if self.engine and self.engine.is_running:
             self.engine.stop()
             self.log_message("Stop signal sent to automation engine")
